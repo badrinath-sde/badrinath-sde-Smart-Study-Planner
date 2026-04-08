@@ -1,24 +1,28 @@
+const debug = process.env.GEMINI_DEBUG === 'true';
+
 const generateQuestions = async (subject, topic, difficulty) => {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey === 'your_gemini_api_key_here') {
-    return getSampleQuestions(subject, topic, difficulty);
+    throw new Error('Question generation is temporarily unavailable.');
   }
 
   const modelsToTry = [
-    'gemini-2.0-flash',
-    'gemini-pro-latest',
     'gemini-flash-latest'
   ];
+  const totalQuestions = 20;
+  const totalBatches = 3;
+  const batchSizes = Array.from({ length: totalBatches }, (_, index) =>
+    Math.floor(totalQuestions / totalBatches) + (index < totalQuestions % totalBatches ? 1 : 0)
+  );
 
   let lastError = null;
-  let sawTruncationError = false;
 
   for (const model of modelsToTry) {
     try {
       console.log(`Attempting question generation with [${model}] in batches...`);
       const normalizedQuestions = [];
 
-      for (let batchIndex = 0; batchIndex < 10; batchIndex++) {
+      for (let batchIndex = 0; batchIndex < totalBatches; batchIndex++) {
         const batchQuestions = await generateQuestionBatch({
           apiKey,
           model,
@@ -26,13 +30,14 @@ const generateQuestions = async (subject, topic, difficulty) => {
           topic,
           difficulty,
           batchIndex,
-          batchSize: 2
+          batchSize: batchSizes[batchIndex],
+          totalBatches
         });
         normalizedQuestions.push(...batchQuestions);
       }
 
-      if (normalizedQuestions.length !== 20) {
-        throw new Error(`AI returned ${normalizedQuestions.length} valid MCQs instead of 20`);
+      if (normalizedQuestions.length !== totalQuestions) {
+        throw new Error(`AI returned ${normalizedQuestions.length} valid MCQs instead of ${totalQuestions}`);
       }
       
       console.log(`Successfully generated questions with [${model}]`);
@@ -40,91 +45,104 @@ const generateQuestions = async (subject, topic, difficulty) => {
     } catch (error) {
       console.error(`Error with [${model}]:`, error.message);
       lastError = error.message;
-      if (/truncated/i.test(error.message)) {
-        sawTruncationError = true;
-      }
     }
   }
 
-  if (sawTruncationError) {
-    console.warn('All Gemini models produced truncated responses. Falling back to sample questions.');
-    return getSampleQuestions(subject, topic, difficulty);
-  }
-
-  throw new Error(`AI Generation Failed. Last Error: ${lastError}. Please check your API key quota or try again in a few minutes.`);
+  throw new Error(lastError || 'Question generation is temporarily unavailable.');
 };
 
-async function generateQuestionBatch({ apiKey, model, subject, topic, difficulty, batchIndex, batchSize }) {
-  const response = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: getGenerationPrompt(subject, topic, difficulty, batchIndex, batchSize) }] }],
-        generationConfig: {
-          response_mime_type: "application/json",
-          temperature: 0.2,
-          maxOutputTokens: 1400
+async function generateQuestionBatch({ apiKey, model, subject, topic, difficulty, batchIndex, batchSize, totalBatches }) {
+  const maxRetries = 2;
+  let lastError = null;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const promptText = getGenerationPrompt(subject, topic, difficulty, batchIndex, batchSize, totalBatches);
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: promptText }] }],
+            generationConfig: {
+              response_mime_type: "application/json",
+              temperature: 0.2,
+              maxOutputTokens: 2500
+            }
+          })
         }
-      })
+      );
+
+      const responseText = await response.text();
+      console.log(`Gemini [${model}] Batch ${batchIndex + 1} Status:`, response.status);
+      if (debug) {
+        console.log(`Gemini [${model}] Batch ${batchIndex + 1} prompt:`, promptText.slice(0, 2000));
+        console.log(`Gemini [${model}] Batch ${batchIndex + 1} raw response text:`, responseText.slice(0, 2000));
+      }
+
+      let data;
+      try {
+        data = JSON.parse(responseText);
+      } catch (jsonError) {
+        const message = response.ok
+          ? 'Gemini returned invalid JSON'
+          : `Gemini HTTP ${response.status} returned invalid JSON`;
+        if (debug) {
+          console.error(`Gemini [${model}] Batch ${batchIndex + 1} JSON parse error:`, jsonError.message);
+        }
+        throw new Error(message);
+      }
+
+      if (!response.ok) {
+        const errorMsg = data.error?.message || `Gemini HTTP ${response.status}`;
+        if (debug) {
+          console.error(`Gemini [${model}] Batch ${batchIndex + 1} HTTP error response:`, data);
+        }
+        throw new Error(errorMsg);
+      }
+
+      if (!data.candidates || !data.candidates[0]) {
+        const errorMsg = data.error?.message || 'No candidates in response';
+        if (debug) {
+          console.error(`Gemini [${model}] Batch ${batchIndex + 1} no candidate data:`, JSON.stringify(data));
+        }
+        throw new Error(errorMsg);
+      }
+
+      const text = extractResponseText(data, debug);
+      const parsed = parseAiJson(text, debug);
+      if (!parsed.questions) {
+        if (debug) {
+          console.error(`Parsed AI JSON was invalid for batch ${batchIndex + 1}:`, text);
+        }
+        throw new Error(`Invalid JSON structure from AI in batch ${batchIndex + 1}`);
+      }
+
+      const normalizedQuestions = normalizeQuestions(parsed.questions, batchSize);
+      if (normalizedQuestions.length !== batchSize) {
+        throw new Error(`Batch ${batchIndex + 1} returned ${normalizedQuestions.length} valid MCQs instead of ${batchSize}`);
+      }
+
+      return normalizedQuestions;
+    } catch (error) {
+      lastError = error;
+      if (error.message.includes('truncated') && attempt < maxRetries) {
+        console.log(`Gemini [${model}] Batch ${batchIndex + 1} truncated, retrying (attempt ${attempt + 1}/${maxRetries + 1})`);
+        continue;
+      }
+      throw error;
     }
-  );
-
-  const data = await response.json();
-  console.log(`Gemini [${model}] Batch ${batchIndex + 1} Status:`, response.status);
-
-  if (!data.candidates || !data.candidates[0]) {
-    const errorMsg = data.error?.message || 'No candidates in response';
-    throw new Error(errorMsg);
   }
 
-  const text = extractResponseText(data);
-  const parsed = parseAiJson(text);
-  if (!parsed.questions) {
-    throw new Error(`Invalid JSON structure from AI in batch ${batchIndex + 1}`);
-  }
-
-  const normalizedQuestions = normalizeQuestions(parsed.questions, batchSize);
-  if (normalizedQuestions.length !== batchSize) {
-    throw new Error(`Batch ${batchIndex + 1} returned ${normalizedQuestions.length} valid MCQs instead of ${batchSize}`);
-  }
-
-  return normalizedQuestions;
+  throw lastError;
 }
 
-const getGenerationPrompt = (subject, topic, difficulty, batchIndex, batchSize) => `Generate a rigorous academic test for a student studying ${subject} at ${difficulty} level.
-Topic: "${topic}"
-Batch: ${batchIndex + 1} of 10
+const getGenerationPrompt = (subject, topic, difficulty, batchIndex, batchSize, totalBatches) => `Generate ${batchSize} unique MCQs for ${subject} ${topic} (${difficulty}).
 
-Test Structure:
-1. Generate exactly ${batchSize} unique Multiple Choice Questions (1 mark each).
+- Short questions, 4 options A-D (1-5 words each), correct answer, 3-5 word explanation.
 
-Requirements:
-- These questions must be different from the other batches for this same topic.
-- Each question text must be short and clear.
-- MCQ questions should have 4 options (A, B, C, D).
-- Each option must be 1 to 5 words only.
-- Each MCQ must include the correct answer and a very short explanation of why that answer is correct.
-- Keep each explanation to 4 to 8 words maximum.
-- Difficulty: ${difficulty}
-
-RETURN ONLY A MINIFIED RAW JSON OBJECT.
-NO MARKDOWN, NO PREAMBLE, NO TEXT AFTER THE JSON, NO COMMENTS, NO TRAILING COMMAS.
-
-JSON Structure:
-{
-  "questions": [
-    {
-      "type": "mcq",
-      "question": "string",
-      "options": ["A) option", "B) option", "C) option", "D) option"],
-      "correctAnswer": "A) option",
-      "explanation": "string",
-      "marks": 1
-    }
-  ]
-}`;
+Output ONLY minified JSON: {"questions":[{"type":"mcq","question":"string","options":["A) opt","B) opt","C) opt","D) opt"],"correctAnswer":"A) opt","explanation":"string","marks":1}]}`;
 
 const evaluateAnswers = async (questions, userAnswers) => {
   return evaluateLocally(questions, userAnswers);
@@ -168,7 +186,7 @@ function normalizeQuestions(questions = [], limit = 20) {
     }));
 }
 
-function extractResponseText(data) {
+function extractResponseText(data, debug = false) {
   const parts = data?.candidates?.[0]?.content?.parts || [];
   const text = parts
     .map(part => part?.text || '')
@@ -178,16 +196,24 @@ function extractResponseText(data) {
     .trim();
 
   if (!text) {
+    if (debug) {
+      console.error('Gemini response had no text content:', JSON.stringify(data));
+    }
     throw new Error('Empty AI response');
   }
 
   return text;
 }
 
-function parseAiJson(text) {
+function parseAiJson(text, debug = false) {
   try {
     return JSON.parse(text);
   } catch (error) {
+    if (debug) {
+      console.error('JSON parsing failed, raw text:', text);
+      console.error('Parsing error:', error.message);
+    }
+
     const start = text.indexOf('{');
     const end = text.lastIndexOf('}');
 
@@ -209,22 +235,6 @@ function parseAiJson(text) {
 
     throw error;
   }
-}
-
-function getSampleQuestions(subject, topic, difficulty) {
-  const mcqs = [];
-  for (let i = 1; i <= 20; i++) {
-    mcqs.push({
-      type: 'mcq',
-      question: `Sample MCQ ${i}: Which of the following is related to "${topic}" in ${subject}?`,
-      options: [`A) Option A for Q${i}`, `B) Option B for Q${i}`, `C) Option C for Q${i}`, `D) Option D for Q${i}`],
-      correctAnswer: `A) Option A for Q${i}`,
-      explanation: `Option A is the correct choice for sample MCQ ${i} because it is the intended example answer for ${topic} at ${difficulty} level.`,
-      marks: 1
-    });
-  }
-
-  return mcqs;
 }
 
 module.exports = { generateQuestions, evaluateAnswers };

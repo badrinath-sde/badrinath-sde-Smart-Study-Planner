@@ -25,6 +25,19 @@ const getRemainingSeconds = test => {
   return Math.max(0, (test.timeLimitSeconds || 600) - elapsedSeconds);
 };
 
+const showRetryToast = () =>
+  toast('Test generation is taking a break. Please try again after 5 minutes.', {
+    duration: 4000,
+    style: {
+      borderRadius: '12px',
+      background: '#FFFBEB',
+      color: '#92400E',
+      border: '1px solid #FCD34D',
+      padding: '12px 16px',
+      fontSize: '14px',
+    },
+  });
+
 const WeeklyTest = () => {
   const [subjects, setSubjects] = useState([]);
   const [schedules, setSchedules] = useState([]);
@@ -107,8 +120,8 @@ const WeeklyTest = () => {
       setAnswers(new Array(data.questions.length).fill(''));
       setResults(null);
       setTimeLeft(getRemainingSeconds(data));
-    } catch (err) {
-      toast.error(err.response?.data?.message || 'Failed to generate test');
+    } catch {
+      showRetryToast();
     } finally {
       setGenerating(false);
     }

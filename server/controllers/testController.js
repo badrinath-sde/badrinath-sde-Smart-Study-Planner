@@ -40,7 +40,11 @@ const generateTest = async (req, res) => {
     });
   } catch (error) {
     console.error('Generate test error:', error);
-    res.status(500).json({ message: error.message || 'Failed to generate test' });
+    const response = { message: 'Please try again after 5 minutes.' };
+    if (process.env.GEMINI_DEBUG === 'true') {
+      response.detail = error.message;
+    }
+    res.status(503).json(response);
   }
 };
 
@@ -58,7 +62,7 @@ const evaluateTest = async (req, res) => {
       return res.status(404).json({ message: 'Test not found' });
     }
 
-    const feedback = await evaluateAnswers(test.questions, answers, test.subject.name, test.topic);
+    const feedback = await evaluateAnswers(test.questions, answers);
 
     const score = feedback.reduce((sum, f) => sum + (f.marksAwarded || 0), 0);
     const submittedAt = new Date();
